@@ -1,50 +1,38 @@
-"""IPv4 traffic analysis for loaded packet captures."""
+"""IPv4 traffic and directional flow analysis for packet captures."""
 
 from __future__ import annotations
 
-from collections import Counter
-from dataclasses import dataclass, field
 from typing import Iterable
 
-from scapy.layers.inet import ICMP, IP, TCP, UDP
+from scapy.layers.dns import DNS
+from scapy.layers.inet import IP, TCP, UDP
 from scapy.packet import Packet
 
-PROTOCOL_NAMES = ("TCP", "UDP", "ICMP", "Other")
+from packetscope.heuristics import evaluate_heuristics
+from packetscope.models import (
+    AnalysisResult,
+    FlowKey,
+    FlowStats,
+    HostTraffic,
+    PROTOCOL_NAMES,
+)
 
-
-@dataclass
-class HostTraffic:
-    """Packet and IPv4-byte totals associated with one host."""
-
-    packets: int = 0
-    bytes: int = 0
-
-    def add_packet(self, packet_size: int) -> None:
-        """Add one packet and its IPv4-layer size to the totals."""
-        self.packets += 1
-        self.bytes += packet_size
-
-
-@dataclass
-class AnalysisResult:
-    """Aggregated statistics produced from a capture."""
-
-    total_packets: int = 0
-    ipv4_packets: int = 0
-    protocol_counts: Counter[str] = field(
-        default_factory=lambda: Counter({name: 0 for name in PROTOCOL_NAMES})
-    )
-    unique_hosts: set[str] = field(default_factory=set)
-    source_traffic: dict[str, HostTraffic] = field(default_factory=dict)
-    destination_traffic: dict[str, HostTraffic] = field(default_factory=dict)
-    destination_ports: Counter[tuple[str, int]] = field(default_factory=Counter)
+__all__ = [
+    "AnalysisResult",
+    "FlowKey",
+    "FlowStats",
+    "HostTraffic",
+    "PROTOCOL_NAMES",
+    "analyze_packets",
+]
 
 
 def analyze_packets(packets: Iterable[Packet]) -> AnalysisResult:
     """Analyze IPv4 packets and return aggregate traffic statistics.
 
     Non-IPv4 packets contribute only to ``total_packets``. Traffic byte totals
-    measure IPv4 datagram sizes, not Ethernet frame sizes.
+    measure IPv4 datagram sizes, not Ethernet frame sizes. TCP and UDP flows are
+    directional and keyed by their full 5-tuple.
     """
     result = AnalysisResult()
 
@@ -58,21 +46,85 @@ def analyze_packets(packets: Iterable[Packet]) -> AnalysisResult:
         destination = str(ip_layer.dst)
         packet_size = _ipv4_size(ip_layer)
         protocol = _protocol_name(int(ip_layer.proto))
+        timestamp = _packet_timestamp(packet)
 
         result.ipv4_packets += 1
         result.protocol_counts[protocol] += 1
         result.unique_hosts.update((source, destination))
+        result.source_destinations.setdefault(source, set()).add(destination)
         result.source_traffic.setdefault(source, HostTraffic()).add_packet(packet_size)
         result.destination_traffic.setdefault(destination, HostTraffic()).add_packet(
             packet_size
         )
 
-        if protocol == "TCP" and isinstance(ip_layer.payload, TCP):
-            result.destination_ports[(protocol, int(ip_layer.payload.dport))] += 1
-        elif protocol == "UDP" and isinstance(ip_layer.payload, UDP):
-            result.destination_ports[(protocol, int(ip_layer.payload.dport))] += 1
+        transport = ip_layer.payload
+        if protocol == "TCP" and isinstance(transport, TCP):
+            _record_transport_packet(
+                result, source, destination, "TCP", transport, packet_size, timestamp
+            )
+            _record_tcp_syn_attempt(result, source, destination, transport)
+        elif protocol == "UDP" and isinstance(transport, UDP):
+            _record_transport_packet(
+                result, source, destination, "UDP", transport, packet_size, timestamp
+            )
 
+        if (
+            protocol in {"TCP", "UDP"}
+            and isinstance(transport, (TCP, UDP))
+            and int(transport.dport) == 53
+            and DNS in transport
+            and int(transport[DNS].qr) == 0
+        ):
+            result.dns_query_timestamps.setdefault(source, []).append(timestamp)
+
+    result.findings = evaluate_heuristics(result)
     return result
+
+
+def _record_transport_packet(
+    result: AnalysisResult,
+    source: str,
+    destination: str,
+    protocol: str,
+    transport: TCP | UDP,
+    packet_size: int,
+    timestamp: float,
+) -> None:
+    """Update destination-port and directional flow statistics."""
+    source_port = int(transport.sport)
+    destination_port = int(transport.dport)
+    result.destination_ports[(protocol, destination_port)] += 1
+
+    key = FlowKey(
+        source_ip=source,
+        destination_ip=destination,
+        source_port=source_port,
+        destination_port=destination_port,
+        protocol=protocol,
+    )
+    flow = result.flows.setdefault(
+        key,
+        FlowStats(
+            source_ip=source,
+            destination_ip=destination,
+            source_port=source_port,
+            destination_port=destination_port,
+            protocol=protocol,
+        ),
+    )
+    flow.add_packet(packet_size, timestamp)
+
+
+def _record_tcp_syn_attempt(
+    result: AnalysisResult, source: str, destination: str, tcp_layer: TCP
+) -> None:
+    """Record an initial SYN packet (SYN set and ACK not set)."""
+    flags = int(tcp_layer.flags)
+    if not flags & 0x02 or flags & 0x10:
+        return
+    result.syn_attempts[source] += 1
+    result.syn_destination_ports.setdefault(source, set()).add(int(tcp_layer.dport))
+    result.syn_destination_hosts.setdefault(source, set()).add(destination)
 
 
 def _ipv4_size(ip_layer: IP) -> int:
@@ -80,6 +132,14 @@ def _ipv4_size(ip_layer: IP) -> int:
     if ip_layer.len is not None:
         return max(0, int(ip_layer.len))
     return len(bytes(ip_layer))
+
+
+def _packet_timestamp(packet: Packet) -> float:
+    """Return a packet timestamp as seconds since the Unix epoch."""
+    try:
+        return float(packet.time)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
 
 
 def _protocol_name(protocol_number: int) -> str:
