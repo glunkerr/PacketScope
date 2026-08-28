@@ -95,24 +95,21 @@ def _port_table(result: AnalysisResult) -> Table:
 def _flow_table(result: AnalysisResult) -> Table:
     table = Table(title="Top directional flows by IPv4 bytes")
     table.add_column("Proto")
-    table.add_column("Source IP")
-    table.add_column("SPort", justify="right")
-    table.add_column("Destination IP")
-    table.add_column("DPort", justify="right")
+    table.add_column("Flow (source -> destination)", overflow="fold")
     table.add_column("Pkts", justify="right")
     table.add_column("Bytes", justify="right")
     table.add_column("Duration", justify="right")
     if not result.flows:
-        table.add_row("N/A", "N/A", "N/A", "N/A", "N/A", "0", "0", "0.000s")
+        table.add_row("N/A", "N/A", "0", "0", "0.000s")
         return table
 
     for flow in _ranked_flows(result)[:10]:
         table.add_row(
             flow.protocol,
-            flow.source_ip,
-            str(flow.source_port),
-            flow.destination_ip,
-            str(flow.destination_port),
+            (
+                f"{flow.source_ip}:{flow.source_port} -> "
+                f"{flow.destination_ip}:{flow.destination_port}"
+            ),
             f"{flow.packet_count:,}",
             f"{flow.byte_count:,}",
             f"{flow.duration:.3f}s",

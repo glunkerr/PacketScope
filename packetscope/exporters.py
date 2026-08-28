@@ -120,7 +120,7 @@ def _flow_record(flow: FlowStats) -> dict[str, object]:
         "byte_count": flow.byte_count,
         "first_seen": flow.first_seen,
         "last_seen": flow.last_seen,
-        "duration": flow.duration,
+        "duration": round(flow.duration, 6),
     }
 
 

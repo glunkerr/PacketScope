@@ -16,3 +16,5 @@ report.json
 report.html
 packetscope-report*.json
 packetscope-report*.html
+demo-report.json
+demo-report.html
