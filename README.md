@@ -1,3 +1,7 @@
+## Repository note
+
+This repository is a sanitized public version of an earlier project. Personal data, private captures, environment-specific details, and other sensitive information were removed before publication. As a result, the GitHub commit history reflects the cleanup and public-release process rather than the full original development timeline.
+
 # PacketScope
 
 PacketScope is a Python command-line application for inspecting PCAP and
